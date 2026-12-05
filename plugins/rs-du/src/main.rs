@@ -5,6 +5,7 @@
 #[macro_use]
 extern crate winrust_common;
 mod clean;
+mod compact_os;
 use winrust_common::mft::*;
 // Reads the NTFS MFT (see mft.rs), sums sizes up the parent chain, prints the biggest folders and files. Needs admin (raw volume handle).
 // shortcuts: attribute lists / extension records are ignored (very fragmented files are undercounted),
@@ -29,6 +30,9 @@ fn wipe(p: &Path) {
 fn main() {
     winrust_common::utf8_console();
     let a: Vec<String> = env::args().skip(1).collect();
+    if a.iter().any(|arg| arg == "--compact-os") {
+        std::process::exit(compact_os::run(&a));
+    }
     let flag = |f: &str| a.iter().any(|x| x == f);
     let val = |f: &str, d: usize| a.iter().position(|x| x == f).and_then(|i| a.get(i + 1)?.parse().ok()).unwrap_or(d);
     let drive = a.first().filter(|x| x.len() == 2 && x.ends_with(':')).and_then(|x| x.chars().next()).unwrap_or('C').to_ascii_uppercase();

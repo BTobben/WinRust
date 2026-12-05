@@ -3,6 +3,7 @@
 // With a server running, `rs <term>` answers in milliseconds; without one it scans the volume itself.
 // rs --install / --uninstall   (admin) run the server at every boot as a SYSTEM scheduled task.
 use std::{
+    collections::BinaryHeap,
     env,
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
@@ -27,7 +28,7 @@ use windows_sys::Win32::{
 /// number is dropped), so lookup is a plain Vec index. Names live in one byte arena instead of one
 /// String each. ~12 bytes per slot + the name bytes, about a third of a HashMap<u64, (u64, String)>.
 #[derive(Clone, Copy, Default)]
-#[repr(C, packed(2))] // 10 bytes, not 12: ~3 MB less per 1.6 M slots (the snapshot file keeps its 12-byte slots)
+#[repr(C, packed(2))] // 10 bytes per in-memory slot
 struct Ent {
     parent: u32, // parent's record number
     off: u32,    // name offset in the arena
@@ -44,7 +45,8 @@ struct Index {
     garbage: usize, // arena bytes owned by deleted/renamed entries
 }
 
-const MAGIC: &[u8; 8] = b"RSIDX001";
+const MAGIC_V1: &[u8; 8] = b"RSIDX001";
+const MAGIC: &[u8; 8] = b"RSIDX002";
 const REC_MASK: u64 = (1 << 48) - 1;
 const MAX_REC: usize = 1 << 28; // ignore absurd record numbers rather than allocating for them
 
@@ -69,7 +71,13 @@ impl Index {
             }
             self.ents.resize(rec + 1, Ent::default());
         }
-        let old = self.ents[rec].len as usize;
+        let entry = self.ents[rec];
+        if entry.len != 0 && self.name(&entry) == name {
+            // Moving a file or replaying a create event can leave its name unchanged.
+            self.ents[rec].parent = (parent & REC_MASK) as u32;
+            return;
+        }
+        let old = entry.len as usize;
         if old > 0 {
             self.garbage += old;
         } else {
@@ -107,24 +115,33 @@ impl Index {
         self.ents.get(rec as usize).filter(|e| e.len > 0).map(|e| (e.parent, self.name(e)))
     }
 
-    /// `f(record number, name)` over every live entry, split across all cores; results keep record order.
-    fn par_filter_map<T: Send>(&self, f: impl Fn(u32, &str) -> Option<T> + Sync) -> Vec<T> {
+    /// Each worker counts every match but only retains its best candidates.
+    fn par_best<T: Ord + Send>(&self, limit: usize, f: impl Fn(u32, &str) -> Option<T> + Sync) -> (Vec<T>, usize) {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
         let chunk = self.ents.len().div_ceil(threads).max(1);
         std::thread::scope(|s| {
             let f = &f;
-            let jobs: Vec<_> = self
-                .ents
-                .chunks(chunk)
-                .enumerate()
-                .map(|(ci, c)| {
-                    s.spawn(move || {
-                        let live = c.iter().enumerate().filter(|(_, e)| e.len > 0);
-                        live.filter_map(|(i, e)| f((ci * chunk + i) as u32, self.name(e))).collect::<Vec<T>>()
-                    })
+            let jobs: Vec<_> = self.ents.chunks(chunk).enumerate().map(|(ci, entries)| {
+                s.spawn(move || {
+                    let mut best = BinaryHeap::new();
+                    let mut count = 0;
+                    for (i, entry) in entries.iter().enumerate().filter(|(_, e)| e.len > 0) {
+                        if let Some(hit) = f((ci * chunk + i) as u32, self.name(entry)) {
+                            count += 1;
+                            keep_best(&mut best, limit, hit);
+                        }
+                    }
+                    (best, count)
                 })
-                .collect();
-            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+            }).collect();
+            let mut best = BinaryHeap::new();
+            let mut count = 0;
+            for job in jobs {
+                let (local, matches) = job.join().unwrap();
+                count += matches;
+                for hit in local { keep_best(&mut best, limit, hit); }
+            }
+            (best.into_vec(), count)
         })
     }
 
@@ -144,34 +161,45 @@ impl Index {
     /// snapshot is consistent with, so a later run can replay only what changed since.
     fn write_to(&self, w: &mut impl Write, jid: u64, usn: i64) -> io::Result<()> {
         w.write_all(MAGIC)?;
-        for v in [jid, usn as u64, self.ents.len() as u64, self.arena.len() as u64, self.live as u64] {
+        for v in [jid, usn as u64, self.ents.len() as u64, (self.arena.len() - self.garbage) as u64, self.live as u64] {
             w.write_all(&v.to_le_bytes())?;
         }
         for e in &self.ents {
             w.write_all(&e.parent.to_le_bytes())?;
-            w.write_all(&e.off.to_le_bytes())?;
             w.write_all(&e.len.to_le_bytes())?;
-            w.write_all(&[0, 0])?;
         }
-        w.write_all(&self.arena)
+        // Names follow slot order, so offsets are implicit and deleted names take no space.
+        for entry in self.ents.iter().filter(|e| e.len > 0) {
+            w.write_all(self.name(entry).as_bytes())?;
+        }
+        Ok(())
     }
 
     /// Inverse of write_to. None for anything that is not a fully consistent snapshot: the arena is read
     /// back through `from_utf8_unchecked`, so every live name is re-validated here.
     fn read_from(b: &[u8]) -> Option<(Index, u64, i64)> {
         const HEADER: usize = 8 + 5 * 8;
-        if b.len() < HEADER || &b[..8] != MAGIC {
-            return None;
-        }
+        let header = b.get(..HEADER)?;
+        let legacy = &header[..8] == MAGIC_V1;
+        if !legacy && &header[..8] != MAGIC { return None; }
+        let stride = if legacy { 12 } else { 6 };
         let num = |i: usize| u64::from_le_bytes(b[8 + i * 8..16 + i * 8].try_into().unwrap());
         let (jid, usn, n_ents, arena_len, live) = (num(0), num(1) as i64, num(2) as usize, num(3) as usize, num(4) as usize);
-        if n_ents > MAX_REC || b.len() != HEADER + n_ents * 12 + arena_len {
+        if n_ents > MAX_REC || arena_len > u32::MAX as usize { return None; }
+        let names_start = HEADER.checked_add(n_ents.checked_mul(stride)?)?;
+        if b.len() != names_start.checked_add(arena_len)? {
             return None;
         }
-        let arena = b[HEADER + n_ents * 12..].to_vec();
+        let arena = b[names_start..].to_vec();
         let (mut ents, mut seen, mut used) = (Vec::with_capacity(n_ents), 0usize, 0usize);
-        for c in b[HEADER..HEADER + n_ents * 12].chunks_exact(12) {
-            let e = Ent { parent: u32::from_le_bytes(c[0..4].try_into().unwrap()), off: u32::from_le_bytes(c[4..8].try_into().unwrap()), len: u16::from_le_bytes(c[8..10].try_into().unwrap()) };
+        for c in b[HEADER..names_start].chunks_exact(stride) {
+            let parent = u32::from_le_bytes(c[..4].try_into().unwrap());
+            let (off, length_at) = if legacy {
+                (u32::from_le_bytes(c[4..8].try_into().unwrap()), 8)
+            } else {
+                (used as u32, 4)
+            };
+            let e = Ent { parent, off, len: u16::from_le_bytes(c[length_at..length_at + 2].try_into().unwrap()) };
             if e.len > 0 {
                 let name = arena.get(e.off as usize..e.off as usize + e.len as usize)?;
                 std::str::from_utf8(name).ok()?;
@@ -180,16 +208,24 @@ impl Index {
             }
             ents.push(e);
         }
-        (seen == live).then(|| (Index { ents, arena, live, garbage: arena_len.saturating_sub(used) }, jid, usn))
+        (seen == live && used <= arena_len && (legacy || used == arena_len)).then(|| (Index { ents, arena, live, garbage: arena_len - used }, jid, usn))
     }
 
     /// Drop the slack left by growth; call once after the initial scan.
     fn shrink(&mut self) {
-        self.compact();
+        if self.garbage != 0 { self.compact(); }
         self.ents.shrink_to_fit();
         self.arena.shrink_to_fit();
     }
 }
+fn keep_best<T: Ord>(best: &mut BinaryHeap<T>, limit: usize, hit: T) {
+    if best.len() < limit {
+        best.push(hit);
+    } else if let Some(mut worst) = best.peek_mut() {
+        if hit < *worst { *worst = hit; }
+    }
+}
+
 const SHOW: usize = 100;
 
 fn open_volume(drive: char) -> Result<HANDLE, String> {
@@ -439,7 +475,7 @@ fn contains_ci(name: &str, t: &str) -> bool {
 fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
     // Shortcuts (.lnk) are candidates first: Start Menu entries are how apps get found, and a plain
     // name-length cut could drop "Google Chrome.lnk" behind hundreds of chrome_*.pak files.
-    let mut hits: Vec<(u8, u8, usize, u32)> = idx.par_filter_map(|rec, n| {
+    let (hits, total) = idx.par_best(1000, |rec, n| {
         if !terms.iter().all(|t| contains_ci(n, t)) {
             return None;
         }
@@ -447,13 +483,6 @@ fn query(idx: &Index, drive: char, terms: &[String]) -> (Vec<String>, usize) {
         let rank = if n == terms[0] { 0 } else if n.starts_with(&terms[0]) { 1 } else { 2 };
         Some((!(n.ends_with(".lnk") || n.ends_with(".exe")) as u8, rank, n.len(), rec))
     });
-    let total = hits.len();
-    // shortcut: ties beyond the best CAND candidates are cut in arbitrary order; raise CAND if that ever shows.
-    const CAND: usize = 1000;
-    if hits.len() > CAND {
-        hits.select_nth_unstable(CAND - 1);
-        hits.truncate(CAND);
-    }
     // Order: Start Menu apps, other shortcuts (.lnk), .exe files, everything else; inside a tier by name match rank;
     // ties: OS component stores (WinSxS, WindowsApps) last, then shorter paths first.
     let mut paths: Vec<(u8, u8, u8, usize, String)> = hits
@@ -757,10 +786,50 @@ mod tests {
         idx.insert(13, 6, "old name");
         idx.insert(13, 6, "new name"); // leaves garbage in the arena
         idx.remove(7);
-        let (back, jid, usn) = Index::read_from(&snapshot(&idx)).unwrap();
-        assert_eq!((jid, usn, back.len(), back.garbage), (42, 1000, idx.len(), idx.garbage));
+        let bytes = snapshot(&idx);
+        assert_eq!(bytes.len(), 48 + idx.ents.len() * 6 + idx.arena.len() - idx.garbage);
+        let (back, jid, usn) = Index::read_from(&bytes).unwrap();
+        assert_eq!((jid, usn, back.len(), back.garbage), (42, 1000, idx.len(), 0));
         assert_eq!(full_path(&back, 'C', 13), "C:\\Users\\Docs\\new name");
         assert_eq!(query(&back, 'C', &["report".into()]).1, 1); // record 7 stays deleted
+    }
+
+    #[test]
+    fn unchanged_name_can_move_without_allocating_again() {
+        let mut idx = sample();
+        let size = idx.arena.len();
+        idx.insert(7, 5, "Report Final.TXT");
+        assert_eq!(idx.get(7), Some((5, "Report Final.TXT")));
+        assert_eq!((idx.arena.len(), idx.garbage, idx.len()), (size, 0, 7));
+    }
+
+    #[test]
+    fn legacy_snapshot_with_a_gap_migrates_on_write() {
+        let mut bytes = MAGIC_V1.to_vec();
+        for field in [42u64, 1000, 2, 5, 1] { bytes.extend_from_slice(&field.to_le_bytes()); }
+        bytes.extend_from_slice(&[0; 12]); // unused record zero
+        bytes.extend_from_slice(&[0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]);
+        bytes.extend_from_slice(b"xxabc");
+        let (idx, _, _) = Index::read_from(&bytes).unwrap();
+        assert_eq!(idx.get(1), Some((0, "abc")));
+        let migrated = snapshot(&idx);
+        assert_eq!(migrated.len(), 48 + 2 * 6 + 3);
+        assert_eq!(Index::read_from(&migrated).unwrap().0.get(1), idx.get(1));
+    }
+
+    #[test]
+    fn bounded_candidates_match_a_full_sort_and_count_every_hit() {
+        let mut idx = Index::new();
+        for id in 1..8193 {
+            idx.insert(id, 0, if id % 2 == 0 { "even" } else { "odd" });
+        }
+        let score = |id: u32, name: &str| (name == "even").then_some((id % 37, id));
+        let (mut actual, count) = idx.par_best(1000, score);
+        let mut expected: Vec<_> = (1..8193).filter(|id| id % 2 == 0).map(|id| (id % 37, id)).collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(count, expected.len());
+        assert_eq!(actual, expected[..1000]);
     }
 
     #[test]
@@ -835,8 +904,9 @@ mod tests {
     fn compaction_keeps_live_names() {
         let mut idx = sample();
         let big = "x".repeat(1000);
-        for _ in 0..9000 {
-            idx.insert(20, 6, &big); // each rewrite orphans 1000 bytes -> triggers compact() past 8 MB
+        let other = "y".repeat(1000);
+        for i in 0..9000 {
+            idx.insert(20, 6, if i % 2 == 0 { &other } else { &big });
         }
         assert!(idx.arena.len() < 4 << 20, "arena was not compacted: {}", idx.arena.len());
         assert_eq!(idx.get(20).unwrap().1, big);

@@ -120,6 +120,20 @@ The gear menu also sets the bar position (bottom, top, left or right: a side bar
 
 The choice is stored in `%ProgramData%\WinRust\style.txt`.
 
+## Storage on small Windows drives
+
+Run `rs-du --compact-os` to query Windows system-file compression without scanning the drive.
+In an administrator terminal, `rs-du --compact-os enable` requests compression and
+`rs-du --compact-os disable` requests decompression (which requires free disk space).
+These commands apply to the running Windows installation. They use Windows' own
+`compact.exe`, show its output and return its exit code. Regular scans and cleanups
+do not change this setting.
+
+The search service writes a compact index with six bytes per NTFS record slot plus
+the live UTF-8 filenames. It can load older snapshots and upgrades them on the next
+save. Broad searches count all matches while retaining at most 1,000 candidates
+per worker before the final ranking.
+
 ## Benchmark
 
 One-off measurements on one machine (Windows 11 IoT Enterprise 10.0.26300, RTX 4060 Laptop, NTFS). Treat them as orders of magnitude, not lab numbers.
