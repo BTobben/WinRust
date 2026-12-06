@@ -372,7 +372,7 @@ pub(crate) unsafe fn reset_page() {
     gear_page("\u{E777}", t!("Сбросить всё?", "Reset everything?", ja: "すべてをリセットしますか?", pt: "Restaurar tudo?", zh: "全部重置？"), t!("Тема, цвета, панель. Сохранённые виды останутся", "Theme, colors, bar. Saved looks stay", ja: "テーマ、色、バー。保存した外観は残ります", pt: "Tema, cores, barra. As aparências salvas permanecem", zh: "主题、颜色、任务栏。已保存的外观保留"), items, |i| {
         if i == 0 {
             i18n::style::reset_all();
-            crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, 0));
+            crate::OPTS.iter().for_each(|o| crate::set_opt(o.0, crate::default_opt(o.0)));
             relook(true);
         }
         style_menu();

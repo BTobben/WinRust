@@ -228,7 +228,14 @@ pub(crate) const OPTS: [(Opt, &str); 10] = [
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 10]> = std::sync::OnceLock::new();
 
 fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 10] {
-    OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
+    OPT_VALS.get_or_init(|| OPTS.map(|(o, f)| {
+        std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok())
+            .unwrap_or_else(|| default_opt(o)).into()
+    }))
+}
+
+pub(crate) fn default_opt(o: Opt) -> u32 {
+    (matches!(o, Opt::Keyboard) && unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) } > 0) as u32
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
@@ -238,7 +245,7 @@ pub(crate) fn opt(o: Opt) -> u32 {
 pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
     let f = appdata_file(OPTS[o as usize].1);
-    let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    let _ = if v == default_opt(o) { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
 }
 
 fn uses(name: &str) -> u32 {
@@ -2875,12 +2882,31 @@ unsafe fn msix_app_id(lnk: &str) -> Option<String> {
     fly::apps_folder().into_iter().map(|a| a.1).find(|id| id.to_lowercase().starts_with(&prefix))
 }
 
-/// Starts a Store app by its app id. false = it did not start (the caller falls back to explorer).
-unsafe fn activate_app(aumid: &str) -> bool {
+/// Activate a packaged app by its registered ID, including packaged desktop apps with a shell verb.
+unsafe fn activate_app(aumid: &str) -> windows::core::Result<()> {
     use windows::Win32::UI::Shell::{ACTIVATEOPTIONS, ApplicationActivationManager, IApplicationActivationManager};
-    CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
-        .and_then(|m| m.ActivateApplication(PCWSTR(wide(aumid).as_ptr()), PCWSTR::null(), ACTIVATEOPTIONS(0)))
-        .is_ok()
+    let activation = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
+        .and_then(|m| {
+            let _ = windows::Win32::System::Com::CoAllowSetForegroundWindow(&m, None);
+            m.ActivateApplication(PCWSTR(wide(aumid).as_ptr()), PCWSTR::null(), ACTIVATEOPTIONS(0))
+        });
+    if activation.is_ok() || IsUserAnAdmin() != 0 {
+        return activation.map(|_| ());
+    }
+    // Some packaged desktop apps expose a shell verb instead of the generic activation contract.
+    let target = wide(&format!(r"shell:AppsFolder\{aumid}"));
+    let mut item = null_mut();
+    if SHParseDisplayName(target.as_ptr(), null_mut(), &mut item, 0, null_mut()) >= 0 {
+        let mut info: SHELLEXECUTEINFOW = zeroed();
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI;
+        info.lpIDList = item.cast();
+        info.nShow = SW_SHOWNORMAL;
+        let ok = ShellExecuteExW(&mut info) != 0;
+        windows::Win32::System::Com::CoTaskMemFree(Some(item.cast()));
+        if ok { return Ok(()); }
+    }
+    activation.map(|_| ())
 }
 
 /// Opens a file, shortcut, URI or program with the desktop user's normal token: the bar itself may run elevated (see the
@@ -2900,7 +2926,7 @@ unsafe fn open(path: &[u16]) {
     // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
     let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
-    if aumid.is_some_and(|id| activate_app(&id)) {
+    if aumid.is_some_and(|id| activate_app(&id).is_ok()) {
         return;
     }
     // A program is a path to Explorer, and Explorer is not the shell on a WinRust machine: `explorer.exe wt.exe` only
@@ -3887,9 +3913,10 @@ fn main() {
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             fly::init(GetModuleHandleW(null()));
             fly::PREVIEW.store(true, Relaxed);
-            fly::toggle(if p == "wifi" { fly::Kind::Wifi } else { fly::Kind::Quick });
+            fly::toggle(match p.as_str() { "start" => fly::Kind::Start, "wifi" => fly::Kind::Wifi, _ => fly::Kind::Quick });
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
