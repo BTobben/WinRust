@@ -55,28 +55,6 @@ unsafe fn open_store() -> bool {
     true
 }
 
-/// Ask the input pane attached to the foreground window to show. A running TabTip process
-/// does not imply that its keyboard is visible. OSK also works on stripped Windows images.
-pub fn touch_keyboard() {
-    use windows::{UI::ViewManagement::InputPane, Win32::System::WinRT::IInputPaneInterop};
-    unsafe {
-        let target = GetForegroundWindow();
-        let shown = windows::core::factory::<InputPane, IInputPaneInterop>()
-            .and_then(|factory| factory.GetForWindow::<InputPane>(windows::Win32::Foundation::HWND(target)))
-            .and_then(|pane| pane.TryShow());
-        if shown == Ok(true) {
-            return;
-        }
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            let osk = PathBuf::from(root).join("System32").join("osk.exe");
-            let result = ShellExecuteW(null_mut(), null(), wide(&osk.to_string_lossy()).as_ptr(), null(), null(), SW_SHOWNORMAL);
-            if result as isize <= 32 {
-                note("Windows could not open the on-screen keyboard.");
-            }
-        }
-    }
-}
-
 struct Net {
     ssid: String,
     q: i32,
@@ -1513,7 +1491,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::Keyboard => {
             let edit = search_edit(FH.get());
             if !edit.is_null() { SetFocus(edit); }
-            touch_keyboard();
+            crate::keyboard::show(FH.get());
         } // the panel stays open: the keys go to its search field
         Act::Store => {
             if open_store() {

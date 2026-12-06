@@ -23,6 +23,7 @@ mod clip;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
+mod keyboard;
 mod quick;
 mod tray;
 mod status;
@@ -3555,7 +3556,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         SHOWDESK if left => winrust_common::desktop::toggle(),
         POW_R | POW_S if left => power_click(h),
         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
-        KEYB if left => fly::touch_keyboard(),
+        KEYB if left => keyboard::show(GetForegroundWindow()),
         GEAR => style_menu(),
         TAPP..=-900 => {
             let slot = (h - TAPP) as usize;
