@@ -17,9 +17,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: BTobben/EdenExplorer
-          ref: c7a4175c8ff58dc2e79ed1c738fee9d8d4543f08
+          ref: 7896d357dff0acff7d85927da3d46c470fa66c26
           path: EdenExplorer
           persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            WinRust
+            WinRust/plugins/rust-search
+            EdenExplorer
       - name: Build combined installer
         shell: pwsh
         run: ./WinRust/scripts/build-all.ps1 -EdenSource ./EdenExplorer
