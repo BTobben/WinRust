@@ -167,6 +167,10 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
+        }
+        // Type Covers, remapped keys and accessibility keyboards can deliver these
+        // desktop gestures as synthesized input. Keep our own replay out of this path.
+        if k.flags & LLKHF_LOWER_IL_INJECTED == 0 && k.dwExtraInfo != winrust_common::fg::INTERNAL_KEY {
             let down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
             let bar = BAR.load(Relaxed) as HWND;
             // Alt+Tab: our own switcher. Without explorer Windows only flips to the next window blindly, and a fullscreen
@@ -215,7 +219,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     // the release already being dispatched, so the shell sometimes saw no other key in time and opened its
                     // Start on top of ours. Swallow the real release and hand the shell an E8 and then a synthetic Win-up:
                     // it sees a key between down and up (so no Start), and the synthetic up still clears the Win key for
-                    // everything else (our own hook skips it: injected). A Win+key chord never reaches here: the key down
+                    // everything else (our own hook skips its replay marker). A Win+key chord never reaches here: the key down
                     // clears WIN_ALONE before the release.
                     let sent = win_release(k.vkCode as u16);
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);

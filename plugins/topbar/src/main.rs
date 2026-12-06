@@ -663,7 +663,7 @@ unsafe fn alt_tab(back: bool) {
     let sw = SWWND.get();
     if IsWindowVisible(sw) == 0 {
         let mut v: Vec<HWND> = Vec::new();
-        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first, then the one before it
+        EnumWindows(Some(collect_switch_window), &mut v as *mut _ as LPARAM); // desktop z-order
         // per monitor: only the windows on the active window's monitor (when there is another one to switch to), shown on that monitor
         let mut mon = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
         if i18n::style::alttab_per_monitor() && !v.is_empty() {
@@ -1104,6 +1104,34 @@ unsafe fn exe_of(h: HWND) -> String {
         c.insert(h as usize, (pid, exe.clone()));
     });
     exe
+}
+
+/// Taskbar buttons and Alt+Tab entries have different ownership rules. An owned
+/// APPWINDOW is independently switchable. For a standard owner choose its visible
+/// active dialog, retaining minimized windows and excluding cloaked desktop frames.
+unsafe extern "system" fn collect_switch_window(h: HWND, lp: LPARAM) -> i32 {
+    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    if IsWindowVisible(h) == 0 || h == GetShellWindow() || h == BAR.load(Relaxed) as HWND
+        || (ex & WS_EX_APPWINDOW == 0 && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 || !GetWindow(h, GW_OWNER).is_null())) {
+        return 1;
+    }
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as _, 4);
+    if cloaked != 0 { return 1; }
+    let popup = GetLastActivePopup(h);
+    let mut target = h;
+    if !popup.is_null() && popup != h && IsWindowVisible(popup) != 0 {
+        let style = GetWindowLongW(popup, GWL_EXSTYLE) as u32;
+        if style & (WS_EX_APPWINDOW | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) == 0 {
+            DwmGetWindowAttribute(popup, 14, &mut cloaked as *mut _ as _, 4);
+            if cloaked == 0 { target = popup; }
+        }
+    }
+    let wins = &mut *(lp as *mut Vec<HWND>);
+    if GetWindowTextLengthW(target) > 0 && !wins.contains(&target) {
+        wins.push(target);
+    }
+    1
 }
 
 unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
@@ -2134,7 +2162,9 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     let fs = covers_monitor(r, m, caption, IsZoomed(fg) != 0);
     // the snipping overlay covers the screen for a moment: the bar sliding away under it flickered (#224)
     let exe = if fs { exe_of(fg).to_lowercase() } else { String::new() };
-    if exe.ends_with("\\snippingtool.exe") || exe.ends_with("\\screenclippinghost.exe") {
+    if exe.ends_with(r"\systemapps\microsoftwindows.client.cbs_cw5n1h2txyewy\searchhost.exe")
+        || exe.ends_with(r"\systemapps\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\startmenuexperiencehost.exe")
+        || exe.ends_with("\\snippingtool.exe") || exe.ends_with("\\screenclippinghost.exe") {
         return None;
     }
     if fs {
@@ -2863,6 +2893,7 @@ unsafe fn keys(vks: &[u16]) {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
+        i.Anonymous.ki.dwExtraInfo = winrust_common::fg::INTERNAL_KEY;
         i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 };
         SendInput(1, &i, size_of::<INPUT>() as i32);
     };
@@ -2877,6 +2908,7 @@ unsafe fn win_release(vk: u16) -> bool {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
+        i.Anonymous.ki.dwExtraInfo = winrust_common::fg::INTERNAL_KEY;
         i.Anonymous.ki.dwFlags = flags;
         i
     };

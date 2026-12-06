@@ -10,6 +10,9 @@ use windows_sys::Win32::{
     },
 };
 
+/// Identifies WinRust focus and shortcut replay to its own desktop hotkey handler.
+pub const INTERNAL_KEY: usize = 0x57524B59;
+
 pub fn force(h: HWND) {
     unsafe {
         // a click on our own window already gives us the right; attaching while its button is down would hand it back
@@ -42,6 +45,7 @@ fn keys(k: &[(u16, bool)]) {
         let mut i: INPUT = unsafe { std::mem::zeroed() };
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
+        i.Anonymous.ki.dwExtraInfo = INTERNAL_KEY;
         i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 };
         unsafe { SendInput(1, &i, size_of::<INPUT>() as i32) };
     }
