@@ -67,6 +67,15 @@ impl Journal {
         run("sc.exe", &["config", name, "start=", mode])
     }
 
+    pub(crate) fn restore_search_host(&self) -> Result<(), String> {
+        for entry in self.entries()? {
+            if is_search_host_debugger(&entry) {
+                return restore(&entry);
+            }
+        }
+        Ok(())
+    }
+
     /// Puts everything back, newest first. The journal is deleted only when every entry was restored, so a retry can finish.
     pub(crate) fn undo(&self) -> Result<(), String> {
         let errs: Vec<String> = self.entries()?.iter().rev().filter_map(|e| restore(e).err()).collect();
@@ -79,7 +88,17 @@ impl Journal {
     }
 }
 
+fn is_search_host_debugger(e: &Entry) -> bool {
+    matches!(e, Entry::Reg { key, name, .. } if key.eq_ignore_ascii_case(SH_KEY) && name.eq_ignore_ascii_case("Debugger"))
+}
+
 fn restore(e: &Entry) -> Result<(), String> {
+    // On migration or uninstall, only undo the exact value written by old WinRust.
+    // A missing value has already been restored. Respect later administrator changes.
+    if is_search_host_debugger(e) && !reg_get(SH_KEY, "Debugger")
+        .is_some_and(|(ty, value)| ty == "REG_SZ" && value.eq_ignore_ascii_case("cmd.exe /c exit")) {
+        return Ok(());
+    }
     match e {
         // the change itself may have failed: a value that is not there is already restored
         Entry::Reg { key, name, old: None } => run("reg", &["delete", key, "/v", name, "/f"]).or_else(|e| if reg_get(key, name).is_none() { Ok(()) } else { Err(e) }),
