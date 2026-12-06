@@ -1,0 +1,42 @@
+name: Eden desktop
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: WinRust
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: BTobben/EdenExplorer
+          ref: c7a4175c8ff58dc2e79ed1c738fee9d8d4543f08
+          path: EdenExplorer
+          persist-credentials: false
+      - name: Build combined installer
+        shell: pwsh
+        run: ./WinRust/scripts/build-all.ps1 -EdenSource ./EdenExplorer
+      - name: Test EdenExplorer
+        working-directory: EdenExplorer
+        run: cargo test --locked --release
+      - name: Test WinRust shell and installer
+        working-directory: WinRust
+        run: cargo test --locked --workspace --features eden
+      - name: Test search service
+        working-directory: WinRust/plugins/rust-search
+        run: cargo test --locked
+      - name: Stage tested installer
+        shell: pwsh
+        run: Copy-Item ./WinRust/target/release/plugin-launcher.exe ./WinRust-Eden.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinRust-Eden-windows-x64
+          path: WinRust-Eden.exe
+          if-no-files-found: error

@@ -24,6 +24,7 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, Invalida
 
 mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
+mod eden;
 mod shellwin; // registers the window as a shell window: "Show in folder" from other apps selects the file
 mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
@@ -801,6 +802,7 @@ fn give_to_open_window() -> bool {
 
 /// Another app asked the shell to show `p` in a folder window (SHOpenFolderAndSelectItems): open its folder here, select it, come to front.
 fn shell_select(h: isize, p: PathBuf) {
+    if eden::reveal(&p) { return; }
     let h = h as HWND;
     let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
     if !cur_dir().as_os_str().eq_ignore_ascii_case(dir.as_os_str()) { load(h, dir.to_path_buf()); }
@@ -2637,6 +2639,7 @@ fn bin_wanted() -> bool {
 }
 
 fn main() {
+    if eden::dispatch() { return; }
     let bin = bin_wanted();
     if let Some(t) = namespace_target().filter(|_| !bin) {
         // control.exe opens its own window; explorer.exe given a namespace address opens it directly (no folder verb involved)

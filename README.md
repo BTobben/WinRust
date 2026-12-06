@@ -120,6 +120,21 @@ The gear menu also sets the bar position (bottom, top, left or right: a side bar
 
 The choice is stored in `%ProgramData%\WinRust\style.txt`.
 
+## WinRust + EdenExplorer desktop
+
+The combined installer keeps WinRust's taskbar, Start, desktop icons, search, settings, notifications
+and shell recovery. Under **Custom**, select **topbar** and **rust-explorer** (Replace Explorer), plus
+the search and settings components you want. In this build the file manager button, Win+E, desktop
+folders and ordinary folder/drive associations open EdenExplorer. Show in folder opens the parent
+with the item selected. Recycle Bin and special Windows shell namespaces retain their existing handlers.
+
+The Windows workflow **Eden desktop** builds both projects from pinned source and publishes
+`WinRust-Eden.exe` as an Actions artifact after the tests pass. For a local build run
+`scripts\build-all.ps1 -EdenSource <path-to-compatible-EdenExplorer-checkout>`.
+For updates, close EdenExplorer and use a newer combined installer. **Remove WinRust** restores
+the saved folder associations and Explorer shell. If the taskbar fails, press Ctrl+Alt+Del,
+open Task Manager, and run `explorer.exe`.
+
 ## Storage on small Windows drives
 
 Run `rs-du --compact-os` to query Windows system-file compression without scanning the drive.

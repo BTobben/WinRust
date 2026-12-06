@@ -1494,7 +1494,7 @@ fn file_explorer_exe() -> String {
 /// to open "Explorer" here, and only windows of explorer.exe matched it, so its button never showed them (a minimized
 /// window looked gone and the click started a second one). Without such a pin they keep their own exe's button.
 fn as_pinned_exe(exe: &str, explorer: &str, explorer_pinned: bool) -> String {
-    if explorer_pinned && exe.ends_with(r"\rust-explorer\rust-explorer.exe") { explorer.to_string() } else { exe.to_string() }
+    if explorer_pinned && (exe.ends_with(r"\rust-explorer\rust-explorer.exe") || exe.ends_with(r"\rust-explorer\edenexplorer.exe")) { explorer.to_string() } else { exe.to_string() }
 }
 
 /// `...\app-1.0.9001\discord.exe` without the version folder: Squirrel apps (Discord, Slack...) move on every update.
@@ -1505,6 +1505,9 @@ fn unversioned(exe: &str) -> String {
 /// A window of `exe` (with AppUserModelID `id`) belongs to a pin of another exe (#198): the same AppUserModelID, a pin of
 /// Squirrel's launcher (`Update.exe --processStart App.exe`) or of an older version folder. All lower-case but `args`.
 fn pin_of_other_exe(target: &str, args: &str, aumid: &str, exe: &str, id: &str) -> bool {
+    if let Some(dir) = exe.strip_suffix(r"\rust-explorer\edenexplorer.exe") {
+        if target.strip_suffix(r"\rust-explorer\rust-explorer.exe") == Some(dir) { return true; }
+    }
     if !aumid.is_empty() && aumid == id {
         return true;
     }
@@ -4163,6 +4166,7 @@ mod tests {
     fn file_manager_windows_belong_to_the_file_explorer_pin() {
         use super::as_pinned_exe;
         let (rx, ex) = (r"c:\program files\rust-explorer\rust-explorer.exe", r"c:\windows\explorer.exe");
+        assert_eq!(as_pinned_exe(r"c:\program files\rust-explorer\edenexplorer.exe", ex, true), ex);
         assert_eq!(as_pinned_exe(rx, ex, true), ex); // the pin the user clicks gets the windows
         assert_eq!(as_pinned_exe(rx, ex, false), rx); // no such pin: the file manager's own pin keeps them
         assert_eq!(as_pinned_exe(r"c:\tools\other.exe", ex, true), r"c:\tools\other.exe");

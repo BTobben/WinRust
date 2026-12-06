@@ -362,7 +362,18 @@ pub(crate) fn rx_install() -> Result<(), String> {
     let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
     let setup_pending = trim_read(RX_SETUP_PENDING)? == Some(1);
     let first_setup = setup_pending || (!rx_dir().join("rust-explorer.exe").is_file() && !has_snapshot);
-    with_payload(&["rust-explorer.exe", "rs-shell.exe"], |d| {
+    let mut files = vec!["rust-explorer.exe", "rs-shell.exe"];
+    if cfg!(feature = "eden") {
+        files.extend(["EdenExplorer.exe", "EdenExplorer-LICENSE.txt"]);
+    }
+    with_payload(&files, |d| {
+        if cfg!(feature = "eden") {
+            // Stage Eden before modifying shell registration. A running copy can be closed and setup retried.
+            fs::create_dir_all(rx_dir()).map_err(|e| e.to_string())?;
+            for name in ["EdenExplorer-LICENSE.txt", "EdenExplorer.exe"] {
+                put(&d.join(name), &rx_dir().join(name))?;
+            }
+        }
         for n in ["rs-shell.exe", "rust-explorer.exe"] {
             let _ = run("taskkill", &["/f", "/im", n]); // an update: a running exe cannot be overwritten
         }
