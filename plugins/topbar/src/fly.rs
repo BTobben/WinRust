@@ -364,7 +364,7 @@ fn score(name: &str, q: &str) -> Option<u8> {
     }
     let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
-    if name.starts_with(q) {
+    if name.starts_with(q) || name.strip_prefix("windows ").is_some_and(|short| short.starts_with(q)) {
         Some(0)
     } else if words.iter().any(|w| w.starts_with(q)) {
         Some(1)
@@ -435,6 +435,19 @@ pub fn is_open(k: Kind) -> bool {
     FLY.get() == Some(k)
 }
 
+/// A native Start activation can arrive immediately after the keyboard hook opens our
+/// panel. Refocus a live panel instead of toggling it closed.
+pub unsafe fn show_start() {
+    let hw = FH.get();
+    if is_open(Kind::Start) && IsWindow(hw) != 0 {
+        force_fg(hw);
+        let edit = search_edit(hw);
+        if !edit.is_null() { SetFocus(edit); }
+    } else {
+        toggle(Kind::Start);
+    }
+}
+
 pub fn any_open() -> bool {
     FLY.get().is_some()
 }
@@ -456,6 +469,28 @@ pub fn start_toggle(path: &str) {
 
 static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+fn loose_app_name<'a>(path: &'a std::path::Path, windows: &std::path::Path) -> Option<&'a str> {
+    if !path.extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    // The search index also contains offline servicing payloads and driver packages.
+    // They are useful in a file search but should never become Start launch targets.
+    let lower = path.to_str()?.to_ascii_lowercase();
+    let win = windows.to_string_lossy().to_ascii_lowercase();
+    if let Ok(relative) = std::path::Path::new(&lower).strip_prefix(&win) {
+        if [r"WinSxS", r"SoftwareDistribution", r"servicing", r"Installer", r"System32\DriverStore"]
+            .iter().any(|dir| relative.starts_with(dir.to_ascii_lowercase())) {
+            return None;
+        }
+    }
+    path.file_stem()?.to_str()
+}
+
+fn app_name_key(name: &str) -> String {
+    let lower = name.to_lowercase().replace('_', " ");
+    lower.strip_prefix("windows ").unwrap_or(&lower).to_owned()
+}
+
 /// Programs that have no Start menu shortcut (a loose loliland.exe): asks rust-search for .exe files matching what is typed
 /// and adds them to the app list, where the normal ranking picks them up. Debounced; the panel repaints when they arrive.
 fn find_loose_exes(hw: HWND) {
@@ -474,18 +509,20 @@ fn find_loose_exes(hw: HWND) {
         // straight to the service's pipe: no rs.exe process per query (and no full disk scan when the service is down)
         let found = winrust_common::search::ask_all(&q);
         let mut apps = APPS.lock().unwrap();
-        let mut added = false;
-        for line in found.iter().filter(|l| l.to_lowercase().ends_with(".exe")).take(12) {
-            let w = wide(line);
-            if apps.iter().any(|a| a.1 == w) {
-                continue;
+        if EXE_GEN.load(Relaxed) != gen_ { return; }
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+        let mut names: std::collections::HashSet<_> = apps.iter().map(|(name, _)| app_name_key(name)).collect();
+        let mut added = 0;
+        for line in &found {
+            let Some(name) = loose_app_name(std::path::Path::new(line), &windows) else { continue };
+            if names.insert(app_name_key(name)) {
+                apps.push((name.to_owned(), wide(line)));
+                added += 1;
+                if added == 12 { break; }
             }
-            let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-            apps.push((name, w));
-            added = true;
         }
         drop(apps);
-        if added {
+        if added > 0 {
             unsafe { InvalidateRect(hw as HWND, null(), 0) };
         }
     });
@@ -2525,6 +2562,20 @@ mod tests {
         assert_eq!(touch.scroll_to(POINT { x: 40, y: 490 }, 6, 40, 7), Some(0));
         assert_eq!(touch.scroll_to(start, 6, 40, 7), Some(3));
         assert!(touch.dragged);
+    }
+
+    #[test]
+    fn supplemental_apps_exclude_servicing_copies_and_recognize_registered_names() {
+        use std::path::Path;
+        let win = Path::new(r"C:\Windows");
+        for dir in ["winsxs", "softwaredistribution", "servicing", "installer", r"system32\driverstore"] {
+            let path = win.join(dir).join(r"component\powershell.exe");
+            assert_eq!(loose_app_name(&path, win), None);
+        }
+        assert_eq!(loose_app_name(Path::new(r"D:\Portable\pwsh.exe"), win), Some("pwsh"));
+        assert_eq!(app_name_key("Windows PowerShell"), app_name_key("powershell"));
+        assert_ne!(app_name_key("Windows PowerShell (x86)"), app_name_key("powershell"));
+        assert_eq!(score("windows powershell", "powershe"), Some(0));
     }
 
     #[test]

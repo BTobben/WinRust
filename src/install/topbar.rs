@@ -30,7 +30,7 @@ pub(crate) const PS_BLOCK: &str = include_str!("profile.ps1");
 pub(crate) const SHELLS: [&str; 2] = ["powershell", "pwsh"];
 
 pub(crate) fn profile_install() -> Result<(), String> {
-    shells_run(&format!("{}$b=@'\n{PS_BLOCK}'@; New-Item -Force -ItemType Directory (Split-Path $p) | Out-Null; Set-Content $p ($t.TrimEnd() + [Environment]::NewLine + $b) -Encoding utf8", ps_strip()))
+    shells_run(&format!("if ((Get-ExecutionPolicy) -in @('Restricted','AllSigned')) {{return}}; {}$b=@'\n{PS_BLOCK}'@; New-Item -Force -ItemType Directory (Split-Path $p) | Out-Null; Set-Content $p ($t.TrimEnd() + [Environment]::NewLine + $b) -Encoding utf8", ps_strip()))
 }
 
 pub(crate) fn profile_uninstall() -> Result<(), String> {

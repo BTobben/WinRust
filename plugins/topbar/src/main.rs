@@ -155,6 +155,7 @@ const SYS_END: i32 = 2; // air after the last icon, inside the pill
 const CLOCK_PAD: i32 = 10; // air on each side of the clock block
 const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block hug its edges
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
+const NATIVE_START_FOREGROUND: u32 = WM_APP + 21;
 const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pressed alone
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
 const ALT_UP: u32 = WM_APP + 12; // posted by the keyboard hook: Alt released while switching (wp 1 = Esc: cancel)
@@ -276,6 +277,9 @@ fn lnk_uses(lnk: &std::path::Path) -> u32 {
 }
 
 thread_local! {
+    static LAST_APP_FOREGROUND: Cell<HWND> = const { Cell::new(null_mut()) };
+    // Native Start returns focus asynchronously after Escape.
+    static START_RETURN: Cell<Option<(HWND, HWND, u64)>> = const { Cell::new(None) };
     static HOST: Cell<HWND> = const { Cell::new(null_mut()) };
     static SKIP: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows their app took off the taskbar (ITaskbarList::DeleteTab)
     static TIPWND: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -2430,6 +2434,15 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
     }
 }
 
+/// Match only the system Start flyout. Search, shell dialogs and unrelated CoreWindows
+/// retain their normal foreground handling.
+unsafe fn system_start_window(hw: HWND) -> bool {
+    let mut class = [0u16; 48];
+    let n = GetClassNameW(hw, class.as_mut_ptr(), class.len() as i32);
+    n > 0 && class[..n as usize].iter().copied().eq("Windows.UI.Core.CoreWindow".encode_utf16())
+        && exe_of(hw).ends_with(r"\systemapps\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\startmenuexperiencehost.exe")
+}
+
 /// Window events (WINEVENT_OUTOFCONTEXT: delivered on the bar's thread inside GetMessageW). Instead of enumerating every
 /// window twice a second, the bar looks again ~30 ms after something that can change a button happened.
 unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, ev: u32, w: HWND, id: i32, child: i32, _: u32, _: u32) {
@@ -2444,6 +2457,11 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
         0x0003 => {
+            if system_start_window(w) {
+                PostMessageW(bar, NATIVE_START_FOREGROUND, w as usize, LAST_APP_FOREGROUND.get() as isize);
+            } else {
+                LAST_APP_FOREGROUND.set(w);
+            }
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
@@ -3725,6 +3743,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
+        NATIVE_START_FOREGROUND => {
+            let target = wp as HWND;
+            if target == GetForegroundWindow() && system_start_window(target) {
+                // The shell holds the foreground while its Start flyout is open.
+                // Let it finish opening and verify focus again before dismissing it.
+                START_RETURN.set(Some((target, lp as HWND, 0)));
+                SetTimer(hwnd, 9, 100, None);
+            }
+        }
+        WM_TIMER if wp == 9 => {
+            KillTimer(hwnd, 9);
+            if let Some((native, previous, deadline)) = START_RETURN.take() {
+                let fg = GetForegroundWindow();
+                if deadline == 0 {
+                    if fg == native && system_start_window(fg) {
+                        keys(&[VK_ESCAPE]);
+                        START_RETURN.set(Some((native, previous, now_ms() + 500)));
+                        SetTimer(hwnd, 9, 30, None);
+                    }
+                } else if fg == native || fg.is_null() {
+                    if now_ms() < deadline {
+                        START_RETURN.set(Some((native, previous, deadline)));
+                        SetTimer(hwnd, 9, 30, None);
+                    }
+                } else if previous.is_null() || fg == previous || fg == hwnd {
+                    fly::show_start();
+                }
+            }
+        }
         WIN_START => fly::toggle(fly::Kind::Start),
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
