@@ -24,6 +24,9 @@ path = "src/update/swap.rs"
 name = "explorer-folder-backups"
 path = "src/install/explorer/folder_backup.rs"
 
+[features]
+eden = []
+
 [dependencies]
 winrust-common = { path = "common" }
 ed25519-dalek = "2.1.1" # signed update manifests (src/update)

@@ -41,6 +41,9 @@ pub(crate) fn install() -> Result<(), String> {
         run(src.join("rs.exe").to_str().unwrap(), &["--install"])?; // copies itself to Program Files, registers boot tasks
         let dst = prog_dir().join("rs-launcher.exe"); // must live somewhere stable: --autostart registers its own path
         let _ = run("taskkill", &["/f", "/im", "rs-launcher.exe"]);
+        // Older launchers used to terminate SearchHost. Stop the old launcher first,
+        // then restore its journaled debugger value before starting the new binary.
+        j.restore_search_host()?;
         put(&src.join("rs-launcher.exe"), &dst)?;
         if logon_task("rs-launcher", &dst) {
             let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/f"]);
@@ -56,9 +59,6 @@ pub(crate) fn install() -> Result<(), String> {
         } else {
             WARN.lock().unwrap().push(t!("службы Windows Search (WSearch) нет в этой системе: шаг пропущен", "the Windows Search service (WSearch) does not exist on this system: step skipped", ja: "Windows Search サービス (WSearch) がこのシステムに存在しません: 手順をスキップしました", pt: "o serviço Pesquisa do Windows (WSearch) não existe neste sistema: etapa ignorada", zh: "此系统上不存在 Windows Search 服务（WSearch）：已跳过该步骤").into());
         }
-        // SearchHost.exe (the Start/Win+S search UI) is not a service, so it gets the same IFEO trick as taskmgr: Windows runs `cmd /c exit` instead.
-        j.set_reg(SH_KEY, "Debugger", "REG_SZ", "cmd.exe /c exit")?;
-        let _ = run("taskkill", &["/f", "/im", "SearchHost.exe"]);
         // cosmetic, and UCPD may deny it (#299)
         soft("SearchboxTaskbarMode", j.set_reg(SB_KEY, "SearchboxTaskbarMode", "REG_DWORD", "0"));
         Ok(())

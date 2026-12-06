@@ -1,6 +1,7 @@
 // Own flyouts instead of the stock Windows ones: Start (search + all apps + power), Wi-Fi, volume, battery
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 use super::*;
+use windows_sys::Win32::UI::Input::Pointer::GetPointerType;
 use std::sync::Mutex;
 use std::{
     collections::HashMap,
@@ -52,13 +53,6 @@ unsafe fn open_store() -> bool {
     AllowSetForegroundWindow(pid); // the card must take the keyboard
     PostMessageW(h, WM_HOTKEY, 3, 0);
     true
-}
-
-/// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
-pub fn touch_keyboard() {
-    let tip = std::env::var_os("CommonProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"microsoft shared\ink\TabTip.exe"));
-    let exe = tip.filter(|p| p.is_file()).unwrap_or_else(|| "osk.exe".into());
-    let _ = std::process::Command::new(exe).spawn();
 }
 
 struct Net {
@@ -135,6 +129,103 @@ thread_local! {
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
     static JUST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) }; // the app pinned last and when: its row pulses
     static GHOST: Cell<(HWND, u64, (i32, i32))> = const { Cell::new((null_mut(), 0, (0, 0))) }; // the closing flyout: window, start, position
+}
+
+const SEARCH_ID: i32 = 101;
+
+unsafe fn search_edit(hw: HWND) -> HWND {
+    GetDlgItem(hw, SEARCH_ID)
+}
+
+unsafe fn create_search(hw: HWND, w: i32) {
+    let edit = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        sc(64), sc(29), sc(w - 128), sc(23), hw, SEARCH_ID as usize as HMENU, GetModuleHandleW(null()), null());
+    if edit.is_null() { return; }
+    let font = CreateFontW(-sc(13), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
+    if SetWindowSubclass(edit, Some(search_proc), 1, font as usize) == 0 {
+        DeleteObject(font);
+        DestroyWindow(edit);
+        return;
+    }
+    SendMessageW(edit, WM_SETFONT, font as usize, 1);
+    let hint = t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用");
+    SendMessageW(edit, 0x1501 /* EM_SETCUEBANNER */, 1, wide(hint).as_ptr() as isize);
+}
+
+unsafe extern "system" fn search_proc(edit: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, font: usize) -> LRESULT {
+    match msg {
+        WM_KEYDOWN if wp == VK_DOWN as usize || wp == VK_UP as usize => return SendMessageW(GetParent(edit), msg, wp, lp),
+        WM_CHAR if wp == 1 => return SendMessageW(edit, 0x00B1 /* EM_SETSEL */, 0, -1),
+        WM_CHAR if wp == 13 || wp == 27 => return SendMessageW(GetParent(edit), msg, wp, lp),
+        WM_NCDESTROY => {
+            let result = DefSubclassProc(edit, msg, wp, lp);
+            DeleteObject(font as HGDIOBJ);
+            return result;
+        }
+        _ => {}
+    }
+    DefSubclassProc(edit, msg, wp, lp)
+}
+
+#[derive(Clone, Copy)]
+struct AppContact {
+    id: u16,
+    row: usize,
+    start: POINT,
+    first: usize,
+    dragged: bool,
+}
+
+impl AppContact {
+    fn scroll_to(&mut self, pt: POINT, threshold: i32, row_height: i32, max_scroll: usize) -> Option<usize> {
+        let delta = self.start.y - pt.y;
+        self.dragged |= delta.abs() > threshold || (self.start.x - pt.x).abs() > threshold;
+        if !self.dragged { return None; }
+        let rows = (delta as f32 / row_height as f32).round() as isize;
+        Some(self.first.saturating_add_signed(rows).min(max_scroll))
+    }
+}
+
+thread_local! {
+    static CONTACT: Cell<Option<AppContact>> = const { Cell::new(None) };
+}
+
+/// WM_POINTER contacts have implicit capture. Consume the entire contact for list rows so
+/// Windows does not promote a swipe to a mouse click before the finger is lifted.
+unsafe fn app_contact(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    let id = wp as u16;
+    let mut pt = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+    ScreenToClient(hw, &mut pt);
+    if msg == WM_POINTERDOWN {
+        let mut kind = 0;
+        if GetPointerType(id as u32, &mut kind) == 0 || kind != PT_TOUCH { return false; }
+        let Some((_, Act::App(row))) = act_at(Kind::Start, pt.x, pt.y) else { return false };
+        if CONTACT.get().is_none() {
+            CONTACT.set(Some(AppContact { id, row, start: pt, first: SCROLL.get(), dragged: false }));
+        }
+        return true;
+    }
+    let Some(mut contact) = CONTACT.get() else { return false };
+    if id != contact.id { return false; }
+    if msg == WM_POINTERCAPTURECHANGED || (wp >> 16) & 0x8000 != 0 {
+        CONTACT.set(None);
+        return true;
+    }
+    if let Some(first) = contact.scroll_to(pt, sc(6).max(1), sc(40).max(1), filtered().len().saturating_sub(ROWS)) {
+        SCROLL.set(first);
+        InvalidateRect(hw, null(), 0);
+    }
+    if msg == WM_POINTERUP {
+        CONTACT.set(None);
+        if !contact.dragged {
+            if let Some((rect, Act::App(row))) = act_at(Kind::Start, pt.x, pt.y) {
+                if row == contact.row { run_act(Act::App(row), rect, pt.x); }
+            }
+        }
+    } else {
+        CONTACT.set(Some(contact));
+    }
+    true
 }
 
 /// January..December in the UI language; Japanese and Chinese name the month by its number (see `month_title`).
@@ -273,7 +364,7 @@ fn score(name: &str, q: &str) -> Option<u8> {
     }
     let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
-    if name.starts_with(q) {
+    if name.starts_with(q) || name.strip_prefix("windows ").is_some_and(|short| short.starts_with(q)) {
         Some(0)
     } else if words.iter().any(|w| w.starts_with(q)) {
         Some(1)
@@ -344,6 +435,19 @@ pub fn is_open(k: Kind) -> bool {
     FLY.get() == Some(k)
 }
 
+/// A native Start activation can arrive immediately after the keyboard hook opens our
+/// panel. Refocus a live panel instead of toggling it closed.
+pub unsafe fn show_start() {
+    let hw = FH.get();
+    if is_open(Kind::Start) && IsWindow(hw) != 0 {
+        force_fg(hw);
+        let edit = search_edit(hw);
+        if !edit.is_null() { SetFocus(edit); }
+    } else {
+        toggle(Kind::Start);
+    }
+}
+
 pub fn any_open() -> bool {
     FLY.get().is_some()
 }
@@ -365,6 +469,28 @@ pub fn start_toggle(path: &str) {
 
 static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+fn loose_app_name<'a>(path: &'a std::path::Path, windows: &std::path::Path) -> Option<&'a str> {
+    if !path.extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    // The search index also contains offline servicing payloads and driver packages.
+    // They are useful in a file search but should never become Start launch targets.
+    let lower = path.to_str()?.to_ascii_lowercase();
+    let win = windows.to_string_lossy().to_ascii_lowercase();
+    if let Ok(relative) = std::path::Path::new(&lower).strip_prefix(&win) {
+        if [r"WinSxS", r"SoftwareDistribution", r"servicing", r"Installer", r"System32\DriverStore"]
+            .iter().any(|dir| relative.starts_with(dir.to_ascii_lowercase())) {
+            return None;
+        }
+    }
+    path.file_stem()?.to_str()
+}
+
+fn app_name_key(name: &str) -> String {
+    let lower = name.to_lowercase().replace('_', " ");
+    lower.strip_prefix("windows ").unwrap_or(&lower).to_owned()
+}
+
 /// Programs that have no Start menu shortcut (a loose loliland.exe): asks rust-search for .exe files matching what is typed
 /// and adds them to the app list, where the normal ranking picks them up. Debounced; the panel repaints when they arrive.
 fn find_loose_exes(hw: HWND) {
@@ -383,18 +509,20 @@ fn find_loose_exes(hw: HWND) {
         // straight to the service's pipe: no rs.exe process per query (and no full disk scan when the service is down)
         let found = winrust_common::search::ask_all(&q);
         let mut apps = APPS.lock().unwrap();
-        let mut added = false;
-        for line in found.iter().filter(|l| l.to_lowercase().ends_with(".exe")).take(12) {
-            let w = wide(line);
-            if apps.iter().any(|a| a.1 == w) {
-                continue;
+        if EXE_GEN.load(Relaxed) != gen_ { return; }
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+        let mut names: std::collections::HashSet<_> = apps.iter().map(|(name, _)| app_name_key(name)).collect();
+        let mut added = 0;
+        for line in &found {
+            let Some(name) = loose_app_name(std::path::Path::new(line), &windows) else { continue };
+            if names.insert(app_name_key(name)) {
+                apps.push((name.to_owned(), wide(line)));
+                added += 1;
+                if added == 12 { break; }
             }
-            let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-            apps.push((name, w));
-            added = true;
         }
         drop(apps);
-        if added {
+        if added > 0 {
             unsafe { InvalidateRect(hw as HWND, null(), 0) };
         }
     });
@@ -1080,6 +1208,7 @@ pub fn context_menu(x: i32) {
 pub fn close() {
     let h = FH.replace(null_mut());
     FLY.set(None);
+    CONTACT.set(None);
     if h.is_null() {
         return;
     }
@@ -1205,7 +1334,7 @@ pub fn toggle(k: Kind) {
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP | WS_CLIPCHILDREN, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
@@ -1221,6 +1350,11 @@ pub fn toggle(k: Kind) {
         FLY.set(Some(k));
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
+        if k == Kind::Start {
+            create_search(hw, size(k).0);
+            let edit = search_edit(hw);
+            if !edit.is_null() { SetFocus(edit); }
+        }
         SetTimer(hw, 1, 1000, None);
         SetTimer(hw, 3, 15, None);
     }
@@ -1253,7 +1387,17 @@ unsafe fn wifi_radio_wlan(on: bool) {
 /// Starts the i-th app of the filtered Start list and counts the launch (search ranks by it). false = no such row.
 unsafe fn launch(i: usize) -> bool {
     let Some(app) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).cloned()) else { return false };
-    if wstr(&app.1).starts_with("shell:") {
+    let path = wstr(&app.1);
+    if let Some(id) = path.strip_prefix(r"shell:AppsFolder\").filter(|id| id.contains('!')) {
+        match activate_app(id) {
+            Ok(_) => { bump_name(&app.0); return true; }
+            Err(err) => {
+                note(&format!("{}: {}", app.0, err));
+                return false;
+            }
+        }
+    }
+    if path.starts_with("shell:") {
         bump_name(&app.0); // open() counts only .lnk files
     }
     open(&app.1);
@@ -1381,7 +1525,11 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             open(&wide(u));
             close();
         }
-        Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
+        Act::Keyboard => {
+            let edit = search_edit(FH.get());
+            if !edit.is_null() { SetFocus(edit); }
+            crate::keyboard::show(FH.get());
+        } // the panel stays open: the keys go to its search field
         Act::Store => {
             if open_store() {
                 close();
@@ -1973,18 +2121,20 @@ unsafe fn paint(hw: HWND, k: Kind) {
             text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
             SelectObject(dc, f_txt);
             let q = QUERY.with_borrow(|q| q.clone());
-            if q.is_empty() {
-                text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用"), r(64, 20, w - 64, 56), pal().dim, DT_LEFT);
-            } else {
-                text(dc, &q, r(64, 20, w - 64, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
+            if search_edit(hw).is_null() {
+                if q.is_empty() {
+                    text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用"), r(64, 20, w - 64, 56), pal().dim, DT_LEFT);
+                } else {
+                    text(dc, &q, r(64, 20, w - 64, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
+                }
+                // a still caret: shows where the typing goes (#235)
+                let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if !q.is_empty() {
+                    DrawTextW(dc, wide(&q).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+                }
+                let cx = (sc(64) + tr.right).min(sc(w - 64)) + sc(1);
+                fill(dc, RECT { left: cx, top: sc(28), right: cx + sc(1).max(1), bottom: sc(48) }, pal().accent, 0);
             }
-            // a still caret: shows where the typing goes (#235)
-            let mut tr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            if !q.is_empty() {
-                DrawTextW(dc, wide(&q).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-            }
-            let cx = (sc(64) + tr.right).min(sc(w - 64)) + sc(1);
-            fill(dc, RECT { left: cx, top: sc(28), right: cx + sc(1).max(1), bottom: sc(48) }, pal().accent, 0);
             if let Some((kr, ka)) = rects(k).into_iter().find(|(_, a)| *a == Act::Keyboard) {
                 g(ka, kr, card, mix(card, pal().text, 0.1), sc(14));
                 SelectObject(dc, f_glyph);
@@ -2102,10 +2252,36 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
     match msg {
         WM_PAINT => paint(hw, k),
+        WM_CTLCOLOREDIT if k == Kind::Start => {
+            let dc = wp as HDC;
+            SetTextColor(dc, pal().text);
+            SetBkColor(dc, card());
+            SetDCBrushColor(dc, card());
+            return GetStockObject(DC_BRUSH) as LRESULT;
+        }
+        WM_COMMAND if k == Kind::Start && wp as u16 == SEARCH_ID as u16 && (wp >> 16) == EN_CHANGE as usize => {
+            let edit = lp as HWND;
+            let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
+            let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+            QUERY.set(String::from_utf16_lossy(&buf[..n as usize]));
+            SEL.set(0);
+            SCROLL.set(0);
+            find_loose_exes(hw);
+            InvalidateRect(hw, null(), 0);
+        }
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED if k == Kind::Start => {
+            if !app_contact(hw, msg, wp, lp) { return DefWindowProcW(hw, msg, wp, lp); }
+        }
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
             // down: keep Start open so the drop can land on it, and close once the button is up (timer 6).
+            if k == Kind::Start && lp != 0 && {
+                let path = exe_of(lp as HWND);
+                path.ends_with(r"\osk.exe") || path.ends_with(r"\textinputhost.exe")
+            } {
+                return 0;
+            }
             if k == Kind::Start && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
                 SetTimer(hw, 6, 150, None);
             } else {
@@ -2247,6 +2423,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 } else if PASS.with_borrow(|p| p.is_some()) {
                     PASS.set(None);
                 } else if k == Kind::Start && QUERY.with_borrow(|q| !q.is_empty()) {
+                    let edit = search_edit(hw);
+                    if !edit.is_null() { SetWindowTextW(edit, wide("").as_ptr()); }
                     QUERY.set(String::new()); // Esc clears the search first, the next one closes
                     SCROLL.set(0);
                     SEL.set(0);
@@ -2332,7 +2510,7 @@ mod tile_glide_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{flip_layout, score, init, is_open, toggle, close_now, Kind, FLY, FH, GetModuleHandleW, SetProcessDPIAware, null, null_mut, DestroyWindow, IsWindow};
+    use super::*;
 
     #[test]
     fn layout_flip_both_ways() {
@@ -2356,6 +2534,13 @@ mod tests {
             assert!(is_open(Kind::Start), "a press right after the close opens it again");
             let live = FH.get();
             assert!(!live.is_null() && IsWindow(live) != 0);
+            let edit = search_edit(live);
+            assert!(!edit.is_null(), "Start exposes a native input field");
+            SetWindowTextW(edit, wide("ChatGPT").as_ptr());
+            assert_eq!(QUERY.with_borrow(Clone::clone), "ChatGPT");
+            SendMessageW(edit, WM_CHAR, 27, 0);
+            assert_eq!(GetWindowTextLengthW(edit), 0, "Escape clears the visible field and filter");
+            assert!(QUERY.with_borrow(String::is_empty));
             DestroyWindow(live);
             close_now();
             // the window is gone but the state still says "open" (what a failed creation or a kill behind our back leaves)
@@ -2365,6 +2550,32 @@ mod tests {
             assert!(is_open(Kind::Start) && IsWindow(FH.get()) != 0, "the press opens a real panel");
             close_now();
         }
+    }
+
+    #[test]
+    fn swipe_scrolls_and_returning_to_the_original_row_cannot_launch_it() {
+        let start = POINT { x: 40, y: 250 };
+        let mut touch = AppContact { id: 1, row: 6, start, first: 3, dragged: false };
+        assert_eq!(touch.scroll_to(POINT { x: 42, y: 246 }, 6, 40, 7), None);
+        assert_eq!(touch.scroll_to(POINT { x: 40, y: 170 }, 6, 40, 7), Some(5));
+        assert_eq!(touch.scroll_to(POINT { x: 40, y: 0 }, 6, 40, 7), Some(7));
+        assert_eq!(touch.scroll_to(POINT { x: 40, y: 490 }, 6, 40, 7), Some(0));
+        assert_eq!(touch.scroll_to(start, 6, 40, 7), Some(3));
+        assert!(touch.dragged);
+    }
+
+    #[test]
+    fn supplemental_apps_exclude_servicing_copies_and_recognize_registered_names() {
+        use std::path::Path;
+        let win = Path::new(r"C:\Windows");
+        for dir in ["winsxs", "softwaredistribution", "servicing", "installer", r"system32\driverstore"] {
+            let path = win.join(dir).join(r"component\powershell.exe");
+            assert_eq!(loose_app_name(&path, win), None);
+        }
+        assert_eq!(loose_app_name(Path::new(r"D:\Portable\pwsh.exe"), win), Some("pwsh"));
+        assert_eq!(app_name_key("Windows PowerShell"), app_name_key("powershell"));
+        assert_ne!(app_name_key("Windows PowerShell (x86)"), app_name_key("powershell"));
+        assert_eq!(score("windows powershell", "powershe"), Some(0));
     }
 
     #[test]

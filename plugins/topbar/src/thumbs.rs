@@ -70,21 +70,24 @@ unsafe fn load_card_icon(w: HWND) -> HICON {
     if window_icon.is_null() { null_mut() } else { CopyIcon(window_icon) }
 }
 
-/// Live previews of `wins` drawn by DWM into `host` over the cards. 0 where there is none (minimized windows show
-/// nothing in DWM: their card keeps the big icon painted underneath).
+/// Live previews of `wins` drawn by DWM into `host` over the cards. 0 when DWM cannot supply a preview.
+/// Minimized windows may still have a cached frame.
 pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<isize> {
     let icons = wins.iter().map(|&w| load_card_icon(w)).collect();
     CARD_ICONS.with_borrow_mut(|all| { all.insert(host as usize, icons); });
     wins.iter().zip(rects).map(|(&w, r)| {
         let mut id = 0isize;
-        if IsIconic(w) != 0 || DwmRegisterThumbnail(host, w, &mut id) != 0 {
+        if DwmRegisterThumbnail(host, w, &mut id) != 0 {
             return 0;
         }
         let mut src = SIZE { cx: 0, cy: 0 };
-        DwmQueryThumbnailSourceSize(id, &mut src);
+        if DwmQueryThumbnailSourceSize(id, &mut src) < 0 || src.cx <= 0 || src.cy <= 0 {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         let a = preview_area(r);
         let (aw, ah) = ((a.right - a.left) as f32, (a.bottom - a.top) as f32);
-        let k = if src.cx > 0 && src.cy > 0 { (aw / src.cx as f32).min(ah / src.cy as f32).min(1.0) } else { 1.0 };
+        let k = (aw / src.cx as f32).min(ah / src.cy as f32).min(1.0);
         let (dw, dh) = ((src.cx as f32 * k) as i32, (src.cy as f32 * k) as i32);
         let (dx, dy) = (a.left + (aw as i32 - dw) / 2, a.top + (ah as i32 - dh) / 2);
         let p = DWM_THUMBNAIL_PROPERTIES {
@@ -95,7 +98,10 @@ pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<
             fVisible: 1,
             fSourceClientAreaOnly: 0,
         };
-        DwmUpdateThumbnailProperties(id, &p);
+        if dw < 1 || dh < 1 || DwmUpdateThumbnailProperties(id, &p) < 0 {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         id
     }).collect()
 }

@@ -23,6 +23,7 @@ mod clip;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
+mod keyboard;
 mod quick;
 mod tray;
 mod status;
@@ -154,6 +155,7 @@ const SYS_END: i32 = 2; // air after the last icon, inside the pill
 const CLOCK_PAD: i32 = 10; // air on each side of the clock block
 const CLOCK_MIN: i32 = 72; // a short date ("1/1/2026") must not make the block hug its edges
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
+const NATIVE_START_FOREGROUND: u32 = WM_APP + 21;
 const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pressed alone
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
 const ALT_UP: u32 = WM_APP + 12; // posted by the keyboard hook: Alt released while switching (wp 1 = Esc: cancel)
@@ -228,7 +230,14 @@ pub(crate) const OPTS: [(Opt, &str); 10] = [
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 10]> = std::sync::OnceLock::new();
 
 fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 10] {
-    OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
+    OPT_VALS.get_or_init(|| OPTS.map(|(o, f)| {
+        std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok())
+            .unwrap_or_else(|| default_opt(o)).into()
+    }))
+}
+
+pub(crate) fn default_opt(o: Opt) -> u32 {
+    (matches!(o, Opt::Keyboard) && unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) } > 0) as u32
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
@@ -238,7 +247,7 @@ pub(crate) fn opt(o: Opt) -> u32 {
 pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
     let f = appdata_file(OPTS[o as usize].1);
-    let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    let _ = if v == default_opt(o) { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
 }
 
 fn uses(name: &str) -> u32 {
@@ -268,6 +277,9 @@ fn lnk_uses(lnk: &std::path::Path) -> u32 {
 }
 
 thread_local! {
+    static LAST_APP_FOREGROUND: Cell<HWND> = const { Cell::new(null_mut()) };
+    // Native Start returns focus asynchronously after Escape.
+    static START_RETURN: Cell<Option<(HWND, HWND, u64)>> = const { Cell::new(None) };
     static HOST: Cell<HWND> = const { Cell::new(null_mut()) };
     static SKIP: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows their app took off the taskbar (ITaskbarList::DeleteTab)
     static TIPWND: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -651,7 +663,7 @@ unsafe fn alt_tab(back: bool) {
     let sw = SWWND.get();
     if IsWindowVisible(sw) == 0 {
         let mut v: Vec<HWND> = Vec::new();
-        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM); // z-order: the active window first, then the one before it
+        EnumWindows(Some(collect_switch_window), &mut v as *mut _ as LPARAM); // desktop z-order
         // per monitor: only the windows on the active window's monitor (when there is another one to switch to), shown on that monitor
         let mut mon = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
         if i18n::style::alttab_per_monitor() && !v.is_empty() {
@@ -1094,6 +1106,34 @@ unsafe fn exe_of(h: HWND) -> String {
     exe
 }
 
+/// Taskbar buttons and Alt+Tab entries have different ownership rules. An owned
+/// APPWINDOW is independently switchable. For a standard owner choose its visible
+/// active dialog, retaining minimized windows and excluding cloaked desktop frames.
+unsafe extern "system" fn collect_switch_window(h: HWND, lp: LPARAM) -> i32 {
+    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    if IsWindowVisible(h) == 0 || h == GetShellWindow() || h == BAR.load(Relaxed) as HWND
+        || (ex & WS_EX_APPWINDOW == 0 && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 || !GetWindow(h, GW_OWNER).is_null())) {
+        return 1;
+    }
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as _, 4);
+    if cloaked != 0 { return 1; }
+    let popup = GetLastActivePopup(h);
+    let mut target = h;
+    if !popup.is_null() && popup != h && IsWindowVisible(popup) != 0 {
+        let style = GetWindowLongW(popup, GWL_EXSTYLE) as u32;
+        if style & (WS_EX_APPWINDOW | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) == 0 {
+            DwmGetWindowAttribute(popup, 14, &mut cloaked as *mut _ as _, 4);
+            if cloaked == 0 { target = popup; }
+        }
+    }
+    let wins = &mut *(lp as *mut Vec<HWND>);
+    if GetWindowTextLengthW(target) > 0 && !wins.contains(&target) {
+        wins.push(target);
+    }
+    1
+}
+
 unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
     let mut cloaked = 0u32; // UWP windows that are suspended / on another desktop are visible but cloaked
@@ -1494,7 +1534,7 @@ fn file_explorer_exe() -> String {
 /// to open "Explorer" here, and only windows of explorer.exe matched it, so its button never showed them (a minimized
 /// window looked gone and the click started a second one). Without such a pin they keep their own exe's button.
 fn as_pinned_exe(exe: &str, explorer: &str, explorer_pinned: bool) -> String {
-    if explorer_pinned && exe.ends_with(r"\rust-explorer\rust-explorer.exe") { explorer.to_string() } else { exe.to_string() }
+    if explorer_pinned && (exe.ends_with(r"\rust-explorer\rust-explorer.exe") || exe.ends_with(r"\rust-explorer\edenexplorer.exe")) { explorer.to_string() } else { exe.to_string() }
 }
 
 /// `...\app-1.0.9001\discord.exe` without the version folder: Squirrel apps (Discord, Slack...) move on every update.
@@ -1505,6 +1545,9 @@ fn unversioned(exe: &str) -> String {
 /// A window of `exe` (with AppUserModelID `id`) belongs to a pin of another exe (#198): the same AppUserModelID, a pin of
 /// Squirrel's launcher (`Update.exe --processStart App.exe`) or of an older version folder. All lower-case but `args`.
 fn pin_of_other_exe(target: &str, args: &str, aumid: &str, exe: &str, id: &str) -> bool {
+    if let Some(dir) = exe.strip_suffix(r"\rust-explorer\edenexplorer.exe") {
+        if target.strip_suffix(r"\rust-explorer\rust-explorer.exe") == Some(dir) { return true; }
+    }
     if !aumid.is_empty() && aumid == id {
         return true;
     }
@@ -2119,7 +2162,9 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     let fs = covers_monitor(r, m, caption, IsZoomed(fg) != 0);
     // the snipping overlay covers the screen for a moment: the bar sliding away under it flickered (#224)
     let exe = if fs { exe_of(fg).to_lowercase() } else { String::new() };
-    if exe.ends_with("\\snippingtool.exe") || exe.ends_with("\\screenclippinghost.exe") {
+    if exe.ends_with(r"\systemapps\microsoftwindows.client.cbs_cw5n1h2txyewy\searchhost.exe")
+        || exe.ends_with(r"\systemapps\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\startmenuexperiencehost.exe")
+        || exe.ends_with("\\snippingtool.exe") || exe.ends_with("\\screenclippinghost.exe") {
         return None;
     }
     if fs {
@@ -2419,6 +2464,15 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
     }
 }
 
+/// Match only the system Start flyout. Search, shell dialogs and unrelated CoreWindows
+/// retain their normal foreground handling.
+unsafe fn system_start_window(hw: HWND) -> bool {
+    let mut class = [0u16; 48];
+    let n = GetClassNameW(hw, class.as_mut_ptr(), class.len() as i32);
+    n > 0 && class[..n as usize].iter().copied().eq("Windows.UI.Core.CoreWindow".encode_utf16())
+        && exe_of(hw).ends_with(r"\systemapps\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\startmenuexperiencehost.exe")
+}
+
 /// Window events (WINEVENT_OUTOFCONTEXT: delivered on the bar's thread inside GetMessageW). Instead of enumerating every
 /// window twice a second, the bar looks again ~30 ms after something that can change a button happened.
 unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, ev: u32, w: HWND, id: i32, child: i32, _: u32, _: u32) {
@@ -2433,6 +2487,11 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
         0x0003 => {
+            if system_start_window(w) {
+                PostMessageW(bar, NATIVE_START_FOREGROUND, w as usize, LAST_APP_FOREGROUND.get() as isize);
+            } else {
+                LAST_APP_FOREGROUND.set(w);
+            }
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
@@ -2834,6 +2893,7 @@ unsafe fn keys(vks: &[u16]) {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
+        i.Anonymous.ki.dwExtraInfo = winrust_common::fg::INTERNAL_KEY;
         i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 };
         SendInput(1, &i, size_of::<INPUT>() as i32);
     };
@@ -2848,6 +2908,7 @@ unsafe fn win_release(vk: u16) -> bool {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
+        i.Anonymous.ki.dwExtraInfo = winrust_common::fg::INTERNAL_KEY;
         i.Anonymous.ki.dwFlags = flags;
         i
     };
@@ -2872,12 +2933,31 @@ unsafe fn msix_app_id(lnk: &str) -> Option<String> {
     fly::apps_folder().into_iter().map(|a| a.1).find(|id| id.to_lowercase().starts_with(&prefix))
 }
 
-/// Starts a Store app by its app id. false = it did not start (the caller falls back to explorer).
-unsafe fn activate_app(aumid: &str) -> bool {
+/// Activate a packaged app by its registered ID, including packaged desktop apps with a shell verb.
+unsafe fn activate_app(aumid: &str) -> windows::core::Result<()> {
     use windows::Win32::UI::Shell::{ACTIVATEOPTIONS, ApplicationActivationManager, IApplicationActivationManager};
-    CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
-        .and_then(|m| m.ActivateApplication(PCWSTR(wide(aumid).as_ptr()), PCWSTR::null(), ACTIVATEOPTIONS(0)))
-        .is_ok()
+    let activation = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL)
+        .and_then(|m| {
+            let _ = windows::Win32::System::Com::CoAllowSetForegroundWindow(&m, None);
+            m.ActivateApplication(PCWSTR(wide(aumid).as_ptr()), PCWSTR::null(), ACTIVATEOPTIONS(0))
+        });
+    if activation.is_ok() || IsUserAnAdmin() != 0 {
+        return activation.map(|_| ());
+    }
+    // Some packaged desktop apps expose a shell verb instead of the generic activation contract.
+    let target = wide(&format!(r"shell:AppsFolder\{aumid}"));
+    let mut item = null_mut();
+    if SHParseDisplayName(target.as_ptr(), null_mut(), &mut item, 0, null_mut()) >= 0 {
+        let mut info: SHELLEXECUTEINFOW = zeroed();
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI;
+        info.lpIDList = item.cast();
+        info.nShow = SW_SHOWNORMAL;
+        let ok = ShellExecuteExW(&mut info) != 0;
+        windows::Win32::System::Com::CoTaskMemFree(Some(item.cast()));
+        if ok { return Ok(()); }
+    }
+    activation.map(|_| ())
 }
 
 /// Opens a file, shortcut, URI or program with the desktop user's normal token: the bar itself may run elevated (see the
@@ -2897,7 +2977,7 @@ unsafe fn open(path: &[u16]) {
     // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
     let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
-    if aumid.is_some_and(|id| activate_app(&id)) {
+    if aumid.is_some_and(|id| activate_app(&id).is_ok()) {
         return;
     }
     // A program is a path to Explorer, and Explorer is not the shell on a WinRust machine: `explorer.exe wt.exe` only
@@ -3526,7 +3606,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         SHOWDESK if left => winrust_common::desktop::toggle(),
         POW_R | POW_S if left => power_click(h),
         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
-        KEYB if left => fly::touch_keyboard(),
+        KEYB if left => keyboard::show(GetForegroundWindow()),
         GEAR => style_menu(),
         TAPP..=-900 => {
             let slot = (h - TAPP) as usize;
@@ -3695,6 +3775,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
+        NATIVE_START_FOREGROUND => {
+            let target = wp as HWND;
+            if target == GetForegroundWindow() && system_start_window(target) {
+                // The shell holds the foreground while its Start flyout is open.
+                // Let it finish opening and verify focus again before dismissing it.
+                START_RETURN.set(Some((target, lp as HWND, 0)));
+                SetTimer(hwnd, 9, 100, None);
+            }
+        }
+        WM_TIMER if wp == 9 => {
+            KillTimer(hwnd, 9);
+            if let Some((native, previous, deadline)) = START_RETURN.take() {
+                let fg = GetForegroundWindow();
+                if deadline == 0 {
+                    if fg == native && system_start_window(fg) {
+                        keys(&[VK_ESCAPE]);
+                        START_RETURN.set(Some((native, previous, now_ms() + 500)));
+                        SetTimer(hwnd, 9, 30, None);
+                    }
+                } else if fg == native || fg.is_null() {
+                    if now_ms() < deadline {
+                        START_RETURN.set(Some((native, previous, deadline)));
+                        SetTimer(hwnd, 9, 30, None);
+                    }
+                } else if previous.is_null() || fg == previous || fg == hwnd {
+                    fly::show_start();
+                }
+            }
+        }
         WIN_START => fly::toggle(fly::Kind::Start),
         ALT_TAB => alt_tab(wp == 1),
         WIN_NUM => win_num(wp),
@@ -3884,9 +3993,10 @@ fn main() {
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             fly::init(GetModuleHandleW(null()));
             fly::PREVIEW.store(true, Relaxed);
-            fly::toggle(if p == "wifi" { fly::Kind::Wifi } else { fly::Kind::Quick });
+            fly::toggle(match p.as_str() { "start" => fly::Kind::Start, "wifi" => fly::Kind::Wifi, _ => fly::Kind::Quick });
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -4163,6 +4273,7 @@ mod tests {
     fn file_manager_windows_belong_to_the_file_explorer_pin() {
         use super::as_pinned_exe;
         let (rx, ex) = (r"c:\program files\rust-explorer\rust-explorer.exe", r"c:\windows\explorer.exe");
+        assert_eq!(as_pinned_exe(r"c:\program files\rust-explorer\edenexplorer.exe", ex, true), ex);
         assert_eq!(as_pinned_exe(rx, ex, true), ex); // the pin the user clicks gets the windows
         assert_eq!(as_pinned_exe(rx, ex, false), rx); // no such pin: the file manager's own pin keeps them
         assert_eq!(as_pinned_exe(r"c:\tools\other.exe", ex, true), r"c:\tools\other.exe");

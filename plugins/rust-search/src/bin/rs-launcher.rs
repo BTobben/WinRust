@@ -1909,38 +1909,6 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     }
 }
 
-fn kill_search_host() {
-    winrust_common::proc::pids("SearchHost.exe").into_iter().for_each(winrust_common::proc::kill);
-}
-
-/// Ends SearchHost the moment it opens a window (a WinEvent, no polling: a process snapshot costs ~9 ms, every 2 s that was
-/// the launcher's whole idle CPU). A full look every 30 s catches one that never makes a window.
-fn search_host_guard() {
-    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
-    unsafe extern "system" fn created(_: HWINEVENTHOOK, _: u32, w: HWND, id: i32, child: i32, _: u32, _: u32) {
-        thread_local! { static LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } // one app opens many windows in a row
-        let mut pid = 0u32;
-        if id != 0 || child != 0 || unsafe { GetWindowThreadProcessId(w, &mut pid) } == 0 || pid == 0 || LAST.replace(pid) == pid {
-            return;
-        }
-        if winrust_common::proc::exe_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("SearchHost.exe")) {
-            winrust_common::proc::kill(pid);
-        }
-    }
-    kill_search_host();
-    unsafe {
-        // EVENT_OBJECT_CREATE, out of context (delivered in this thread's GetMessageW), not for our own windows
-        SetWinEventHook(0x8000, 0x8000, null_mut(), Some(created), 0, 0, 0x0002);
-        SetTimer(null_mut(), 0, 30_000, None);
-        let mut m: MSG = zeroed();
-        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            if m.message == WM_TIMER {
-                kill_search_host();
-            }
-        }
-    }
-}
-
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--check") {
         std::process::exit(mods_rt::check_cli(&std::env::args().nth(2).unwrap_or_default()));
@@ -1994,12 +1962,6 @@ fn main() {
         }
         load_mods(main);
         run_startups(&st(|s| s.mods.clone()));
-        // SearchHost is started by svchost as a packaged app, which ignores the IFEO block the installer sets: end it whenever it appears.
-        // Only when the installer's block is present (an uninstalled / unblocked setup must get its search back).
-        let blocked = winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe", Some("Debugger"));
-        if blocked {
-            std::thread::spawn(|| search_host_guard());
-        }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
